@@ -25,6 +25,7 @@ import com.google.api.gax.grpc.InstantiatingGrpcChannelProvider;
 import com.google.api.gax.rpc.ClientContext;
 import com.google.auth.Credentials;
 import com.google.auth.oauth2.ServiceAccountJwtAccessCredentials;
+import com.google.cloud.bigtable.data.v2.BigtableDataSettings;
 import com.google.cloud.bigtable.data.v2.internal.JwtCredentialsWithAudience;
 import com.google.cloud.bigtable.data.v2.internal.api.InstanceName;
 import com.google.cloud.bigtable.data.v2.internal.compat.DisabledShim;
@@ -34,6 +35,7 @@ import com.google.cloud.bigtable.data.v2.internal.csm.MetricRegistry;
 import com.google.cloud.bigtable.data.v2.internal.csm.Metrics;
 import com.google.cloud.bigtable.data.v2.internal.csm.MetricsImpl;
 import com.google.cloud.bigtable.data.v2.internal.csm.attributes.ClientInfo;
+import com.google.cloud.bigtable.data.v2.internal.csm.exporter.BigtableCloudMonitoringExporter;
 import com.google.cloud.bigtable.data.v2.internal.dp.AlwaysEnabledDirectAccessChecker;
 import com.google.cloud.bigtable.data.v2.internal.dp.ClassicDirectAccessChecker;
 import com.google.cloud.bigtable.data.v2.internal.dp.DirectAccessChecker;
@@ -42,6 +44,9 @@ import com.google.cloud.bigtable.data.v2.stub.metrics.CustomOpenTelemetryMetrics
 import com.google.cloud.bigtable.gaxx.grpc.BigtableTransportChannelProvider;
 import com.google.cloud.bigtable.gaxx.grpc.ChannelPrimer;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Ascii;
+import com.google.common.base.CharMatcher;
+import com.google.common.net.InternetDomainName;
 import io.grpc.ManagedChannelBuilder;
 import io.opencensus.stats.Stats;
 import io.opencensus.stats.StatsRecorder;
@@ -52,9 +57,12 @@ import io.opentelemetry.sdk.OpenTelemetrySdk;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.stream.Stream;
 import javax.annotation.Nullable;
 
 /**
@@ -150,7 +158,7 @@ public class BigtableClientContext {
 
     @Nullable OpenTelemetrySdk builtinOtel = null;
     try {
-      if (settings.areInternalMetricsEnabled()) {
+      if (shouldEnableBuiltinMetrics(settings, credentials)) {
         builtinOtel =
             builtinOtelFactory.create(
                 metricRegistry,
@@ -242,6 +250,85 @@ public class BigtableClientContext {
       metrics.close();
       throw t;
     }
+  }
+
+  @VisibleForTesting
+  static boolean shouldEnableBuiltinMetrics(
+      EnhancedBigtableStubSettings settings, @Nullable Credentials credentials) {
+    if (!settings.areInternalMetricsEnabled()) {
+      return false;
+    }
+
+    Optional<String> effectiveMetricsEndpoint =
+        Stream.of(
+                settings.getMetricsEndpoint(),
+                BigtableCloudMonitoringExporter.getMonitoringEndpointOverride())
+            .filter(s -> !isBlank(s))
+            .findFirst();
+    if (effectiveMetricsEndpoint.isPresent()) {
+      return true;
+    }
+
+    Optional<Credentials> effectiveMetricsCredentials =
+        Stream.of(BigtableDataSettings.getMetricsCredentials(), credentials)
+            .filter(Objects::nonNull)
+            .findFirst();
+    if (!effectiveMetricsCredentials.isPresent()) {
+      logger.log(
+          Level.FINE,
+          "Disabling built-in Cloud Monitoring metrics because no credentials are configured.");
+      return false;
+    }
+
+    String endpoint = settings.getEndpoint();
+    String universeDomain = settings.getUniverseDomain();
+    if (!isStandardBigtableEndpoint(endpoint, universeDomain)) {
+      logger.log(
+          Level.WARNING,
+          String.format(
+              "Disabling built-in Cloud Monitoring metrics because endpoint '%s' is not a standard"
+                  + " Cloud Bigtable endpoint for universe domain '%s'. To enable built-in metrics,"
+                  + " configure the universe domain via setUniverseDomain() or"
+                  + " GOOGLE_CLOUD_UNIVERSE_DOMAIN, or explicitly set a Cloud Monitoring endpoint"
+                  + " via setMetricsEndpoint().",
+              endpoint, universeDomain));
+      return false;
+    }
+
+    return true;
+  }
+
+  @VisibleForTesting
+  static boolean isStandardBigtableEndpoint(
+      @Nullable String endpoint, @Nullable String universeDomain) {
+    if (isBlank(endpoint) || isBlank(universeDomain)) {
+      return false;
+    }
+
+    String normalizedEndpoint = Ascii.toLowerCase(endpoint);
+    if (normalizedEndpoint.endsWith(":443")) {
+      normalizedEndpoint = normalizedEndpoint.substring(0, normalizedEndpoint.length() - 4);
+    }
+    if (!InternetDomainName.isValid(normalizedEndpoint)) {
+      return false;
+    }
+
+    String normalizedUniverse = Ascii.toLowerCase(universeDomain);
+    if (!normalizedEndpoint.endsWith("." + normalizedUniverse)) {
+      return false;
+    }
+
+    // Exclude regional (REP), named PSC, and Private/Restricted Google Access VIPs: built-in
+    // Cloud Monitoring has no corresponding endpoint derivation for these and would otherwise
+    // silently dial global monitoring.<universeDomain>:443.
+    return !normalizedEndpoint.equals("private." + normalizedUniverse)
+        && !normalizedEndpoint.equals("restricted." + normalizedUniverse)
+        && !normalizedEndpoint.endsWith(".rep." + normalizedUniverse)
+        && !normalizedEndpoint.endsWith(".p." + normalizedUniverse);
+  }
+
+  private static boolean isBlank(@Nullable String value) {
+    return value == null || value.trim().isEmpty() || CharMatcher.whitespace().matchesAllOf(value);
   }
 
   @SuppressWarnings("deprecation")
