@@ -30,7 +30,6 @@ import com.google.cloud.bigtable.data.v2.internal.csm.attributes.EnvInfo;
 import com.google.cloud.monitoring.v3.MetricServiceClient;
 import com.google.cloud.monitoring.v3.MetricServiceSettings;
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.base.CharMatcher;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Iterables;
 import com.google.common.util.concurrent.MoreExecutors;
@@ -101,7 +100,7 @@ public class BigtableCloudMonitoringExporter implements MetricExporter {
     if (value == null) {
       return null;
     }
-    String trimmed = CharMatcher.whitespace().trimFrom(value.trim());
+    String trimmed = value.trim();
     return trimmed.isEmpty() ? null : trimmed;
   }
 

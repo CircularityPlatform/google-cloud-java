@@ -44,6 +44,7 @@ import com.google.cloud.bigtable.data.v2.internal.JwtCredentialsWithAudience;
 import com.google.cloud.bigtable.data.v2.internal.csm.metrics.TableAttemptLatency;
 import com.google.cloud.bigtable.data.v2.internal.csm.metrics.TableOperationLatency;
 import com.google.cloud.bigtable.data.v2.stub.BigtableClientContext.BuiltinOtelFactory;
+import com.google.cloud.bigtable.data.v2.stub.BigtableClientContext.EndpointStatus;
 import com.google.cloud.bigtable.data.v2.stub.EnhancedBigtableStubSettings.DirectPathConfig;
 import com.google.cloud.bigtable.data.v2.stub.metrics.CustomOpenTelemetryMetricsProvider;
 import com.google.common.truth.Correspondence;
@@ -498,7 +499,37 @@ class BigtableClientContextTest {
         "bigtable.us-central1.rep.googleapis.com:443",
         "bigtable-mypsc.p.googleapis.com:443",
         "private.googleapis.com:443",
-        "restricted.googleapis.com:443",
+        "restricted.googleapis.com:443"
+      })
+  void testUnsupportedInUniverseEndpointsDisableBuiltinMetricsWithTargetedWarning(String endpoint)
+      throws Exception {
+    Credentials creds = createMockCredentials();
+    EnhancedBigtableStubSettings settings =
+        baseSettingsBuilder()
+            .setCredentialsProvider(FixedCredentialsProvider.create(creds))
+            .setEndpoint(endpoint)
+            .build();
+
+    BigtableClientContext ctx =
+        BigtableClientContext.create(
+            settings, Tags.getTagger(), Stats.getStatsRecorder(), capturingOtelFactory);
+    try {
+      assertThat(capturedOtelCalls).isEmpty();
+      List<LogRecord> warnings = logHandler.recordsAtLevel(Level.WARNING);
+      assertThat(warnings).hasSize(1);
+      String msg = warnings.get(0).getMessage();
+      assertThat(msg).contains(endpoint);
+      assertThat(msg).contains("setMetricsEndpoint");
+      assertThat(msg).doesNotContain("setUniverseDomain");
+      assertThat(msg).doesNotContain("GOOGLE_CLOUD_UNIVERSE_DOMAIN");
+    } finally {
+      ctx.close();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
         "googleapis.com:443",
         ".googleapis.com:443",
         "bigtable.googleapis.com.:443",
@@ -657,6 +688,7 @@ class BigtableClientContextTest {
     }
 
     // Re-evaluating with explicit metricsEndpoint enables built-in metrics.
+    capturedOtelCalls.clear();
     EnhancedBigtableStubSettings explicitMetricsSettings =
         customEndpointSettings.toBuilder().setMetricsEndpoint("monitoring.s3nsapis.fr:443").build();
     BigtableClientContext explicitMetricsCtx =
@@ -676,6 +708,7 @@ class BigtableClientContextTest {
 
     // Re-evaluating from custom channel-provider endpoint by setting matching universeDomain
     // enables built-in metrics.
+    capturedOtelCalls.clear();
     InstantiatingGrpcChannelProvider tpcChannelProvider =
         InstantiatingGrpcChannelProvider.newBuilder()
             .setEndpoint("bigtable.s3nsapis.fr:443")
@@ -694,26 +727,28 @@ class BigtableClientContextTest {
             Stats.getStatsRecorder(),
             capturingOtelFactory);
     try {
-      assertThat(capturedOtelCalls).hasSize(1);
+      assertThat(capturedOtelCalls).isEmpty();
     } finally {
       channelDisabledCtx.close();
     }
 
+    capturedOtelCalls.clear();
     EnhancedBigtableStubSettings tpcSettings =
         channelProviderCustomSettings.toBuilder().setUniverseDomain("s3nsapis.fr").build();
     BigtableClientContext tpcCtx =
         BigtableClientContext.create(
             tpcSettings, Tags.getTagger(), Stats.getStatsRecorder(), capturingOtelFactory);
     try {
-      assertThat(capturedOtelCalls).hasSize(2);
-      assertThat(capturedOtelCalls.get(1).universeDomain).isEqualTo("s3nsapis.fr");
-      assertThat(capturedOtelCalls.get(1).metricsEndpoint).isNull();
+      assertThat(capturedOtelCalls).hasSize(1);
+      assertThat(capturedOtelCalls.get(0).universeDomain).isEqualTo("s3nsapis.fr");
+      assertThat(capturedOtelCalls.get(0).metricsEndpoint).isNull();
     } finally {
       tpcCtx.close();
     }
 
     // Re-evaluating from custom endpoint back to standard TPC via setUniverseDomain enables
     // built-in metrics.
+    capturedOtelCalls.clear();
     EnhancedBigtableStubSettings clearedToTpcSettings =
         customEndpointSettings.toBuilder()
             .setEndpoint(null)
@@ -724,9 +759,9 @@ class BigtableClientContextTest {
         BigtableClientContext.create(
             clearedToTpcSettings, Tags.getTagger(), Stats.getStatsRecorder(), capturingOtelFactory);
     try {
-      assertThat(capturedOtelCalls).hasSize(3);
-      assertThat(capturedOtelCalls.get(2).universeDomain).isEqualTo("s3nsapis.fr");
-      assertThat(capturedOtelCalls.get(2).metricsEndpoint).isNull();
+      assertThat(capturedOtelCalls).hasSize(1);
+      assertThat(capturedOtelCalls.get(0).universeDomain).isEqualTo("s3nsapis.fr");
+      assertThat(capturedOtelCalls.get(0).metricsEndpoint).isNull();
     } finally {
       clearedToTpcCtx.close();
     }
@@ -774,23 +809,27 @@ class BigtableClientContextTest {
   }
 
   @Test
-  void testIsStandardBigtableEndpointEdgeCases() {
-    assertThat(BigtableClientContext.isStandardBigtableEndpoint(null, "googleapis.com")).isFalse();
-    assertThat(BigtableClientContext.isStandardBigtableEndpoint("", "googleapis.com")).isFalse();
-    assertThat(BigtableClientContext.isStandardBigtableEndpoint("   ", "googleapis.com")).isFalse();
+  void testClassifyEndpointEdgeCases() {
+    assertThat(BigtableClientContext.classifyEndpoint(null, "googleapis.com"))
+        .isEqualTo(EndpointStatus.OUTSIDE_UNIVERSE);
+    assertThat(BigtableClientContext.classifyEndpoint("", "googleapis.com"))
+        .isEqualTo(EndpointStatus.OUTSIDE_UNIVERSE);
+    assertThat(BigtableClientContext.classifyEndpoint("   ", "googleapis.com"))
+        .isEqualTo(EndpointStatus.OUTSIDE_UNIVERSE);
+    assertThat(BigtableClientContext.classifyEndpoint("bigtable.googleapis.com:443", null))
+        .isEqualTo(EndpointStatus.OUTSIDE_UNIVERSE);
+    assertThat(BigtableClientContext.classifyEndpoint("bigtable.googleapis.com:443", " "))
+        .isEqualTo(EndpointStatus.OUTSIDE_UNIVERSE);
+    assertThat(BigtableClientContext.classifyEndpoint("BIGTABLE.S3NSAPIS.FR:443", "S3NSAPIS.FR"))
+        .isEqualTo(EndpointStatus.SUPPORTED);
     assertThat(
-            BigtableClientContext.isStandardBigtableEndpoint("bigtable.googleapis.com:443", null))
-        .isFalse();
-    assertThat(BigtableClientContext.isStandardBigtableEndpoint("bigtable.googleapis.com:443", " "))
-        .isFalse();
-    assertThat(
-            BigtableClientContext.isStandardBigtableEndpoint(
-                "BIGTABLE.S3NSAPIS.FR:443", "S3NSAPIS.FR"))
-        .isTrue();
-    assertThat(
-            BigtableClientContext.isStandardBigtableEndpoint(
+            BigtableClientContext.classifyEndpoint(
                 "custom-bigtable.s3nsapis.fr:443", "s3nsapis.fr"))
-        .isTrue();
+        .isEqualTo(EndpointStatus.SUPPORTED);
+    assertThat(
+            BigtableClientContext.classifyEndpoint(
+                "bigtable.us-central1.rep.googleapis.com:443", "googleapis.com"))
+        .isEqualTo(EndpointStatus.UNSUPPORTED_IN_UNIVERSE);
   }
 
   @SuppressWarnings("deprecation")

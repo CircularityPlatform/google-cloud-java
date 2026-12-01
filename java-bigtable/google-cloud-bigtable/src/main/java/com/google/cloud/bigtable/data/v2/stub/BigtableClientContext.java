@@ -45,7 +45,6 @@ import com.google.cloud.bigtable.gaxx.grpc.BigtableTransportChannelProvider;
 import com.google.cloud.bigtable.gaxx.grpc.ChannelPrimer;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Ascii;
-import com.google.common.base.CharMatcher;
 import com.google.common.net.InternetDomainName;
 import io.grpc.ManagedChannelBuilder;
 import io.opencensus.stats.Stats;
@@ -280,55 +279,82 @@ public class BigtableClientContext {
       return false;
     }
 
+    // settings.getEndpoint() reflects explicit endpoints on InstantiatingGrpcChannelProvider, but
+    // opaque providers (e.g. FixedTransportChannelProvider / prebuilt channels) hide the real
+    // target, so built-in metrics remain enabled in that case.
     String endpoint = settings.getEndpoint();
     String universeDomain = settings.getUniverseDomain();
-    if (!isStandardBigtableEndpoint(endpoint, universeDomain)) {
-      logger.log(
-          Level.WARNING,
-          String.format(
-              "Disabling built-in Cloud Monitoring metrics because endpoint '%s' is not a standard"
-                  + " Cloud Bigtable endpoint for universe domain '%s'. To enable built-in metrics,"
-                  + " configure the universe domain via setUniverseDomain() or"
-                  + " GOOGLE_CLOUD_UNIVERSE_DOMAIN, or explicitly set a Cloud Monitoring endpoint"
-                  + " via setMetricsEndpoint().",
-              endpoint, universeDomain));
-      return false;
+    switch (classifyEndpoint(endpoint, universeDomain)) {
+      case SUPPORTED:
+        return true;
+      case UNSUPPORTED_IN_UNIVERSE:
+        logger.log(
+            Level.WARNING,
+            String.format(
+                "Disabling built-in Cloud Monitoring metrics because default Cloud Monitoring"
+                    + " export is not supported for endpoint '%s' (regional, named PSC, or"
+                    + " private/restricted VIP). To enable built-in metrics, explicitly set a"
+                    + " Cloud Monitoring endpoint via setMetricsEndpoint().",
+                endpoint));
+        return false;
+      case OUTSIDE_UNIVERSE:
+      default:
+        logger.log(
+            Level.WARNING,
+            String.format(
+                "Disabling built-in Cloud Monitoring metrics because endpoint '%s' is not in"
+                    + " universe domain '%s'. To enable built-in metrics, configure the universe"
+                    + " domain via setUniverseDomain() or GOOGLE_CLOUD_UNIVERSE_DOMAIN, or"
+                    + " explicitly set a Cloud Monitoring endpoint via setMetricsEndpoint().",
+                endpoint, universeDomain));
+        return false;
     }
-
-    return true;
   }
 
   @VisibleForTesting
-  static boolean isStandardBigtableEndpoint(
+  enum EndpointStatus {
+    SUPPORTED,
+    OUTSIDE_UNIVERSE,
+    UNSUPPORTED_IN_UNIVERSE
+  }
+
+  @VisibleForTesting
+  static EndpointStatus classifyEndpoint(
       @Nullable String endpoint, @Nullable String universeDomain) {
     if (isBlank(endpoint) || isBlank(universeDomain)) {
-      return false;
+      return EndpointStatus.OUTSIDE_UNIVERSE;
     }
 
+    // Deliberately do not trim endpoint (unlike metricsEndpoint): surrounding whitespace on the
+    // data endpoint is treated as malformed rather than normalized away.
     String normalizedEndpoint = Ascii.toLowerCase(endpoint);
     if (normalizedEndpoint.endsWith(":443")) {
       normalizedEndpoint = normalizedEndpoint.substring(0, normalizedEndpoint.length() - 4);
     }
     if (!InternetDomainName.isValid(normalizedEndpoint)) {
-      return false;
+      return EndpointStatus.OUTSIDE_UNIVERSE;
     }
 
     String normalizedUniverse = Ascii.toLowerCase(universeDomain);
     if (!normalizedEndpoint.endsWith("." + normalizedUniverse)) {
-      return false;
+      return EndpointStatus.OUTSIDE_UNIVERSE;
     }
 
-    // Exclude regional (REP), named PSC, and Private/Restricted Google Access VIPs: built-in
-    // Cloud Monitoring has no corresponding endpoint derivation for these and would otherwise
-    // silently dial global monitoring.<universeDomain>:443.
-    return !normalizedEndpoint.equals("private." + normalizedUniverse)
-        && !normalizedEndpoint.equals("restricted." + normalizedUniverse)
-        && !normalizedEndpoint.endsWith(".rep." + normalizedUniverse)
-        && !normalizedEndpoint.endsWith(".p." + normalizedUniverse);
+    // Built-in Cloud Monitoring has no endpoint derivation for REP, named PSC, or
+    // Private/Restricted Google Access VIPs within the universe and would otherwise silently
+    // dial global monitoring.<universeDomain>:443.
+    if (normalizedEndpoint.equals("private." + normalizedUniverse)
+        || normalizedEndpoint.equals("restricted." + normalizedUniverse)
+        || normalizedEndpoint.endsWith(".rep." + normalizedUniverse)
+        || normalizedEndpoint.endsWith(".p." + normalizedUniverse)) {
+      return EndpointStatus.UNSUPPORTED_IN_UNIVERSE;
+    }
+
+    return EndpointStatus.SUPPORTED;
   }
 
   private static boolean isBlank(@Nullable String value) {
-    return value == null || value.trim().isEmpty() || CharMatcher.whitespace().matchesAllOf(value);
+    return value == null || value.trim().isEmpty();
   }
 
   @SuppressWarnings("deprecation")
