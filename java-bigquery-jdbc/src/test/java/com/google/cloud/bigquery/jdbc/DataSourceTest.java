@@ -27,11 +27,19 @@ import static org.mockito.Mockito.mockStatic;
 
 import com.google.cloud.bigquery.exception.BigQueryJdbcException;
 import com.google.cloud.bigquery.exception.BigQueryJdbcRuntimeException;
+import com.google.cloud.bigquery.jdbc.utils.URIBuilder;
+import java.sql.DriverManager;
 import java.sql.SQLException;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 
 public class DataSourceTest {
+
+  private static URIBuilder baseUrl() {
+    return BigQueryJdbcBaseTest.getUriOAuthToken().append("ProjectId", "test-project");
+  }
 
   @Test
   public void testWrapperMethods() throws SQLException {
@@ -137,5 +145,63 @@ public class DataSourceTest {
     assertEquals(
         "custom-universe.example.com",
         BigQueryJdbcUrlUtility.resolveEnvUniverseDomain(" custom-universe.example.com "));
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = {0L, -1L, -3_600_000L})
+  public void testDestinationDatasetExpirationTimeRejectsNonPositiveValues(long invalidValue) {
+    DataSource ds = new DataSource();
+    BigQueryJdbcRuntimeException setterEx =
+        assertThrows(
+            BigQueryJdbcRuntimeException.class,
+            () -> ds.setDestinationDatasetExpirationTime(invalidValue));
+    assertTrue(
+        setterEx
+            .getMessage()
+            .contains(
+                "Invalid value for LargeResultsDatasetExpirationTime. It must be greater than 0."));
+
+    String invalidUrl =
+        baseUrl().append("LargeResultsDatasetExpirationTime", invalidValue).toString();
+    BigQueryJdbcRuntimeException urlEx =
+        assertThrows(BigQueryJdbcRuntimeException.class, () -> DataSource.fromUrl(invalidUrl));
+    assertTrue(
+        urlEx
+            .getMessage()
+            .contains(
+                "Invalid value for LargeResultsDatasetExpirationTime. It must be greater than 0."));
+
+    BigQueryJdbcException driverEx =
+        assertThrows(BigQueryJdbcException.class, () -> DriverManager.getConnection(invalidUrl));
+    assertTrue(
+        driverEx
+            .getMessage()
+            .contains(
+                "Invalid value for LargeResultsDatasetExpirationTime. It must be greater than 0."));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"ds\ninjected", "ds\rinjected", "ds\u0000injected", "ds\u007Finjected"})
+  public void testDestinationDatasetAndTableRejectControlCharacters(String invalidValue) {
+    DataSource ds = new DataSource();
+    BigQueryJdbcRuntimeException datasetEx =
+        assertThrows(
+            BigQueryJdbcRuntimeException.class, () -> ds.setDestinationDataset(invalidValue));
+    assertTrue(datasetEx.getMessage().contains("Control characters are not allowed"));
+
+    BigQueryJdbcRuntimeException tableEx =
+        assertThrows(
+            BigQueryJdbcRuntimeException.class, () -> ds.setDestinationTable(invalidValue));
+    assertTrue(tableEx.getMessage().contains("Control characters are not allowed"));
+  }
+
+  @Test
+  public void testUrlDecodedControlCharactersRejectedForLargeResultProperties() {
+    String invalidDatasetUrl = baseUrl().append("LargeResultDataset", "ds%0Ainjected").toString();
+    assertThrows(BigQueryJdbcRuntimeException.class, () -> DataSource.fromUrl(invalidDatasetUrl));
+    assertThrows(BigQueryJdbcException.class, () -> DriverManager.getConnection(invalidDatasetUrl));
+
+    String invalidTableUrl = baseUrl().append("LargeResultTable", "tbl%0Dinjected").toString();
+    assertThrows(BigQueryJdbcRuntimeException.class, () -> DataSource.fromUrl(invalidTableUrl));
   }
 }

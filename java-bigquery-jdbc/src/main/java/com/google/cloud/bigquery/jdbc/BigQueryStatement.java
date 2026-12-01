@@ -77,14 +77,12 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLWarning;
 import java.sql.Statement;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
@@ -258,11 +256,15 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
     if (this.connection.getJobTimeoutInSeconds() > 0) {
       querySettings.setJobTimeoutMs(this.connection.getJobTimeoutInSeconds() * 1000L);
     }
-    if (this.connection.getDestinationTable() != null) {
-      querySettings.setDestinationTable(this.connection.getDestinationTable());
+    if (!isInternal()) {
+      if (this.connection.getDestinationTable() != null) {
+        querySettings.setDestinationTable(this.connection.getDestinationTable());
+      }
+      if (this.connection.getDestinationDataset() != null) {
+        querySettings.setDestinationDataset(this.connection.getDestinationDataset());
+      }
     }
-    if (this.connection.getDestinationDataset() != null) {
-      querySettings.setDestinationDataset(this.connection.getDestinationDataset());
+    if (this.connection.getDestinationDatasetExpirationTime() > 0) {
       querySettings.setDestinationDatasetExpirationTime(
           this.connection.getDestinationDatasetExpirationTime());
     }
@@ -625,10 +627,14 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
       throws InterruptedException, BigQueryException, BigQueryJdbcException {
     LOG.finer("++enter++");
     Job job = null;
-    // Location is not properly passed from the connection,
-    // so we need to explicitly set it;
-    // Do not set custom JobId here or it will disable jobless queries.
-    JobId jobId = JobId.newBuilder().setLocation(connection.getLocation()).build();
+    // Location is not properly passed from the connection, so we need to explicitly set it.
+    // Only populate a client JobId when destinationTable != null (which already disables jobless
+    // fast query), making jobs.insert retries idempotent for WRITE_EMPTY temp tables.
+    JobId.Builder jobIdBuilder = JobId.newBuilder().setLocation(connection.getLocation());
+    if (jobConfiguration.getDestinationTable() != null) {
+      jobIdBuilder.setJob(generateJobId());
+    }
+    JobId jobId = jobIdBuilder.build();
     Object result = bigQuery.queryWithTimeout(jobConfiguration, jobId, null);
     if (result instanceof TableResult) {
       TableResult tableResult = (TableResult) result;
@@ -783,26 +789,35 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
 
   QueryJobConfiguration.Builder setDestinationDatasetAndTableInJobConfig(
       QueryJobConfiguration.Builder jobConfigurationBuilder) throws BigQueryJdbcException {
-    String destinationTable = this.querySettings.getDestinationTable();
+    String configuredDestinationTable = this.querySettings.getDestinationTable();
     String destinationDataset = this.querySettings.getDestinationDataset();
-    if (destinationDataset != null || destinationTable != null) {
-      if (destinationDataset != null) {
-        checkIfDatasetExistElseCreate(destinationDataset);
-      }
-      if (getUseLegacySql() && destinationDataset == null) {
-        checkIfDatasetExistElseCreate(DEFAULT_DATASET_NAME);
-        destinationDataset = DEFAULT_DATASET_NAME;
-      }
-      if (destinationTable == null) {
-        destinationTable = getDefaultDestinationTable();
-      }
-      return jobConfigurationBuilder
-          .setAllowLargeResults(this.querySettings.getAllowLargeResults())
-          .setDestinationTable(TableId.of(destinationDataset, destinationTable))
-          .setCreateDisposition(JobInfo.CreateDisposition.CREATE_IF_NEEDED)
-          .setWriteDisposition(JobInfo.WriteDisposition.WRITE_TRUNCATE);
+    if (destinationDataset == null && configuredDestinationTable == null) {
+      return jobConfigurationBuilder;
     }
-    return jobConfigurationBuilder;
+
+    if (destinationDataset != null) {
+      checkIfDatasetExistElseCreate(destinationDataset);
+    } else if (getUseLegacySql()) {
+      checkIfDatasetExistElseCreate(DEFAULT_DATASET_NAME);
+      destinationDataset = DEFAULT_DATASET_NAME;
+    } else {
+      throw new BigQueryJdbcException(
+          "LargeResultDataset must be specified when LargeResultTable is set with Standard SQL.");
+    }
+
+    boolean isGeneratedTempTable = (configuredDestinationTable == null);
+    String targetTableName =
+        isGeneratedTempTable ? getDefaultDestinationTable() : configuredDestinationTable;
+    JobInfo.WriteDisposition writeDisposition =
+        isGeneratedTempTable
+            ? JobInfo.WriteDisposition.WRITE_EMPTY
+            : JobInfo.WriteDisposition.WRITE_TRUNCATE;
+
+    return jobConfigurationBuilder
+        .setAllowLargeResults(this.querySettings.getAllowLargeResults())
+        .setDestinationTable(TableId.of(destinationDataset, targetTableName))
+        .setCreateDisposition(JobInfo.CreateDisposition.CREATE_IF_NEEDED)
+        .setWriteDisposition(writeDisposition);
   }
 
   Job getNextJob() {
@@ -1713,9 +1728,7 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
   }
 
   private String getDefaultDestinationTable() {
-    String timeOfCreation = String.valueOf(Instant.now().toEpochMilli());
-    String randomizedId = String.valueOf(new Random().nextInt(9999));
-    return DEFAULT_TABLE_NAME + timeOfCreation + randomizedId;
+    return DEFAULT_TABLE_NAME + UUID.randomUUID().toString().replace("-", "_");
   }
 
   @InternalApi

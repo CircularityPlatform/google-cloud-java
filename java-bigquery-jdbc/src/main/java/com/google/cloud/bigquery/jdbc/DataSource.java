@@ -1160,14 +1160,22 @@ public class DataSource implements javax.sql.DataSource {
   }
 
   public void setDestinationTable(String destinationTable) {
+    validateNoControlCharacters(
+        destinationTable, BigQueryJdbcUrlUtility.LARGE_RESULTS_TABLE_PROPERTY_NAME);
     this.destinationTable = destinationTable;
   }
 
   public void setDestinationDataset(String destinationDataset) {
+    validateNoControlCharacters(
+        destinationDataset, BigQueryJdbcUrlUtility.LARGE_RESULTS_DATASET_PROPERTY_NAME);
     this.destinationDataset = destinationDataset;
   }
 
   public void setDestinationDatasetExpirationTime(long destinationDatasetExpirationTime) {
+    if (destinationDatasetExpirationTime <= 0) {
+      throw new BigQueryJdbcRuntimeException(
+          "Invalid value for LargeResultsDatasetExpirationTime. It must be greater than 0.");
+    }
     this.destinationDatasetExpirationTime = destinationDatasetExpirationTime;
   }
 
@@ -1610,6 +1618,20 @@ public class DataSource implements javax.sql.DataSource {
       throw new BigQueryJdbcRuntimeException(
           String.format(
               "Invalid value for %s. It must be greater than or equal to 0.", propertyName));
+    }
+  }
+
+  private static void validateNoControlCharacters(String value, String propertyName) {
+    if (value == null) {
+      return;
+    }
+    for (int i = 0; i < value.length(); i++) {
+      char c = value.charAt(i);
+      if (c < 0x20 || c == 0x7F) {
+        throw new BigQueryJdbcRuntimeException(
+            String.format(
+                "Invalid value for %s. Control characters are not allowed.", propertyName));
+      }
     }
   }
 
