@@ -61,6 +61,7 @@ class BigQuerySettings {
   private final String destinationTable;
   private final String destinationDataset;
   private final long destinationDatasetExpirationTime;
+  private final boolean explicitDestinationDatasetExpirationTime;
 
   private final long jobTimeoutMs;
 
@@ -108,6 +109,8 @@ class BigQuerySettings {
     this.destinationTable = builder.destinationTable;
     this.destinationDataset = builder.destinationDataset;
     this.destinationDatasetExpirationTime = builder.destinationDatasetExpirationTime;
+    this.explicitDestinationDatasetExpirationTime =
+        builder.explicitDestinationDatasetExpirationTime;
     this.jobTimeoutMs = builder.jobTimeoutMs;
     this.maximumBillingTier = builder.maximumBillingTier;
     this.priority = builder.priority;
@@ -273,6 +276,10 @@ class BigQuerySettings {
     return destinationDatasetExpirationTime;
   }
 
+  boolean hasExplicitDestinationDatasetExpirationTime() {
+    return explicitDestinationDatasetExpirationTime;
+  }
+
   /** Returns the timeout associated with this job */
   Long getJobTimeoutMs() {
     return jobTimeoutMs;
@@ -426,6 +433,9 @@ class BigQuerySettings {
         + "destinationDatasetExpirationTime="
         + destinationDatasetExpirationTime
         + ", "
+        + "explicitDestinationDatasetExpirationTime="
+        + explicitDestinationDatasetExpirationTime
+        + ", "
         + "jobTimeoutMs="
         + jobTimeoutMs
         + ", "
@@ -501,6 +511,7 @@ class BigQuerySettings {
     private String destinationTable;
     private String destinationDataset;
     private long destinationDatasetExpirationTime;
+    private boolean explicitDestinationDatasetExpirationTime;
     private long jobTimeoutMs;
     private int maximumBillingTier;
     private QueryJobConfiguration.Priority priority;
@@ -543,6 +554,8 @@ class BigQuerySettings {
       this.destinationTable = querySettings.getDestinationTable();
       this.destinationDataset = querySettings.getDestinationDataset();
       this.destinationDatasetExpirationTime = querySettings.destinationDatasetExpirationTime;
+      this.explicitDestinationDatasetExpirationTime =
+          querySettings.explicitDestinationDatasetExpirationTime;
       this.jobTimeoutMs = querySettings.getJobTimeoutMs();
       this.maximumBillingTier = querySettings.getMaximumBillingTier();
       this.priority = querySettings.getPriority();
@@ -728,6 +741,12 @@ class BigQuerySettings {
 
     Builder setDestinationDatasetExpirationTime(long destinationDatasetExpirationTime) {
       this.destinationDatasetExpirationTime = destinationDatasetExpirationTime;
+      return this;
+    }
+
+    Builder setExplicitDestinationDatasetExpirationTime(
+        boolean explicitDestinationDatasetExpirationTime) {
+      this.explicitDestinationDatasetExpirationTime = explicitDestinationDatasetExpirationTime;
       return this;
     }
 

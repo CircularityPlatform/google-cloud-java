@@ -44,7 +44,9 @@ import com.google.cloud.bigquery.JobStatistics.QueryStatistics.StatementType;
 import com.google.cloud.bigquery.JobStatistics.ScriptStatistics;
 import com.google.cloud.bigquery.QueryJobConfiguration;
 import com.google.cloud.bigquery.Schema;
+import com.google.cloud.bigquery.StandardTableDefinition;
 import com.google.cloud.bigquery.TableId;
+import com.google.cloud.bigquery.TableInfo;
 import com.google.cloud.bigquery.TableResult;
 import com.google.cloud.bigquery.exception.BigQueryJdbcException;
 import com.google.cloud.bigquery.exception.BigQueryJdbcSqlFeatureNotSupportedException;
@@ -168,6 +170,18 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
 
   final BigQuerySettings querySettings;
 
+  private static final class TempTablePlan {
+    static final TempTablePlan NONE = new TempTablePlan(null, false);
+
+    final TableId tempTableId;
+    final boolean needsTableExpiration;
+
+    TempTablePlan(TableId tempTableId, boolean needsTableExpiration) {
+      this.tempTableId = tempTableId;
+      this.needsTableExpiration = needsTableExpiration;
+    }
+  }
+
   // Variables Required for the ReferenceQueue implementation
   static ReferenceQueue<BigQueryArrowResultSet> referenceQueueArrowRs = new ReferenceQueue<>();
   static ReferenceQueue<BigQueryJsonResultSet> referenceQueueJsonRs = new ReferenceQueue<>();
@@ -285,6 +299,8 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
       querySettings.setDestinationDatasetExpirationTime(
           this.connection.getDestinationDatasetExpirationTime());
     }
+    querySettings.setExplicitDestinationDatasetExpirationTime(
+        this.connection.hasExplicitDestinationDatasetExpirationTime());
     // only create session if enable session and session info is null
     if (this.connection.isSessionEnabled()) {
       querySettings.setEnableSession(this.connection.isSessionEnabled());
@@ -327,8 +343,8 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
     logQueryExecutionStart(sql);
     QueryJobConfiguration.Builder jobConfiguration = getJobConfig(sql);
     jobConfiguration = applyParametersIfPresent(jobConfiguration);
-    jobConfiguration = setDestinationDatasetAndTableInJobConfig(jobConfiguration);
-    runQuery(sql, jobConfiguration.build());
+    TempTablePlan tempTablePlan = configureDestinationDatasetAndTable(jobConfiguration);
+    runQuery(sql, jobConfiguration.build(), tempTablePlan);
 
     if (!isSingularResultSet()) {
       throw new BigQueryJdbcException(
@@ -387,10 +403,11 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
     logQueryExecutionStart(sql);
     QueryJobConfiguration.Builder jobConfiguration = getJobConfig(sql);
     jobConfiguration = applyParametersIfPresent(jobConfiguration);
+    TempTablePlan tempTablePlan = TempTablePlan.NONE;
     if (isLargeResultsEnabled() && getQueryType(jobConfiguration.build(), null) == SqlType.SELECT) {
-      jobConfiguration = setDestinationDatasetAndTableInJobConfig(jobConfiguration);
+      tempTablePlan = configureDestinationDatasetAndTable(jobConfiguration);
     }
-    runQuery(sql, jobConfiguration.build());
+    runQuery(sql, jobConfiguration.build(), tempTablePlan);
     return getCurrentResultSet() != null;
   }
 
@@ -689,6 +706,48 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
     }
   }
 
+  private void applyTempTableExpirationBestEffort(TableId tableId, BigQueryConnection conn) {
+    if (conn != null && conn.isTempTableUpdateForbidden()) {
+      return;
+    }
+    long nowMs = System.currentTimeMillis();
+    long ttlMs = this.querySettings.getDestinationDatasetExpirationTime();
+    long expirationTimeMs = (Long.MAX_VALUE - nowMs < ttlMs) ? Long.MAX_VALUE : nowMs + ttlMs;
+    try {
+      TableInfo tableInfo =
+          TableInfo.newBuilder(tableId, StandardTableDefinition.newBuilder().build())
+              .setExpirationTime(expirationTimeMs)
+              .build();
+      this.bigQuery.update(tableInfo);
+      LOG.fine(
+          "Set expirationTime=%d on temporary destination table %s.", expirationTimeMs, tableId);
+    } catch (RuntimeException ex) {
+      if (isAccessDeniedException(ex)) {
+        if (conn == null || conn.markTempTableUpdateForbidden()) {
+          LOG.warning(
+              "Permission denied setting expirationTime on temporary destination table %s;"
+                  + " skipping further temp table expiration updates on this connection: %s",
+              tableId, ex.getMessage());
+        }
+      } else {
+        LOG.warning(
+            "Failed to set expirationTime on temporary destination table %s: %s",
+            tableId, ex.getMessage());
+      }
+    }
+  }
+
+  private static boolean isAccessDeniedException(RuntimeException ex) {
+    if (!(ex instanceof BigQueryException)) {
+      return false;
+    }
+    BigQueryException bqEx = (BigQueryException) ex;
+    if (bqEx.getCode() != HttpURLConnection.HTTP_FORBIDDEN) {
+      return false;
+    }
+    return "accessDenied".equalsIgnoreCase(extractBigQueryErrorReason(bqEx));
+  }
+
   private static String extractBigQueryErrorReason(BigQueryException ex) {
     if (ex.getReason() != null) {
       return ex.getReason();
@@ -890,6 +949,12 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
    */
   @InternalApi
   void runQuery(String query, QueryJobConfiguration jobConfiguration) throws SQLException {
+    runQuery(query, jobConfiguration, TempTablePlan.NONE);
+  }
+
+  private void runQuery(
+      String query, QueryJobConfiguration jobConfiguration, TempTablePlan tempTablePlan)
+      throws SQLException {
     LOG.finer("++enter++");
     LOG.fine("Run Query started");
 
@@ -898,6 +963,8 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
           jobConfiguration.toBuilder().setJobTimeoutMs(Long.valueOf(queryTimeout) * 1000).build();
     }
 
+    TableId executionTempTableId = tempTablePlan.tempTableId;
+    boolean applyTempTableExpiration = tempTablePlan.needsTableExpiration;
     boolean executionStarted = false;
     BigQueryConnection conn = null;
 
@@ -918,6 +985,10 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
       }
       ExecuteResult executeResult = executeJob(jobConfiguration, conn);
       checkNotClosedOrCanceled();
+      if (executionTempTableId != null && applyTempTableExpiration) {
+        applyTempTableExpirationBestEffort(executionTempTableId, conn);
+        checkNotClosedOrCanceled();
+      }
       StatementType statementType = getStatementType(executeResult);
 
       this.currentExecutionBuilder.setStatementType(
@@ -988,18 +1059,19 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
     return destinationDataset != null || destinationTable != null;
   }
 
-  QueryJobConfiguration.Builder setDestinationDatasetAndTableInJobConfig(
+  private TempTablePlan configureDestinationDatasetAndTable(
       QueryJobConfiguration.Builder jobConfigurationBuilder) throws BigQueryJdbcException {
     String configuredDestinationTable = this.querySettings.getDestinationTable();
     String destinationDataset = this.querySettings.getDestinationDataset();
     if (destinationDataset == null && configuredDestinationTable == null) {
-      return jobConfigurationBuilder;
+      return TempTablePlan.NONE;
     }
 
+    boolean needsTableExpiration = false;
     if (destinationDataset != null) {
-      ensureDatasetExists(destinationDataset);
+      needsTableExpiration = ensureDatasetAndCheckNeedsTableExpiration(destinationDataset);
     } else if (getUseLegacySql()) {
-      ensureDatasetExists(DEFAULT_DATASET_NAME);
+      needsTableExpiration = ensureDatasetAndCheckNeedsTableExpiration(DEFAULT_DATASET_NAME);
       destinationDataset = DEFAULT_DATASET_NAME;
     } else {
       throw new BigQueryJdbcException(
@@ -1009,16 +1081,22 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
     boolean isGeneratedTempTable = (configuredDestinationTable == null);
     String targetTableName =
         isGeneratedTempTable ? getDefaultDestinationTable() : configuredDestinationTable;
+    TableId targetTableId = TableId.of(destinationDataset, targetTableName);
     JobInfo.WriteDisposition writeDisposition =
         isGeneratedTempTable
             ? JobInfo.WriteDisposition.WRITE_EMPTY
             : JobInfo.WriteDisposition.WRITE_TRUNCATE;
 
-    return jobConfigurationBuilder
+    jobConfigurationBuilder
         .setAllowLargeResults(this.querySettings.getAllowLargeResults())
-        .setDestinationTable(TableId.of(destinationDataset, targetTableName))
+        .setDestinationTable(targetTableId)
         .setCreateDisposition(JobInfo.CreateDisposition.CREATE_IF_NEEDED)
         .setWriteDisposition(writeDisposition);
+
+    if (isGeneratedTempTable) {
+      return new TempTablePlan(targetTableId, needsTableExpiration);
+    }
+    return TempTablePlan.NONE;
   }
 
   Job getNextJob() {
@@ -1928,7 +2006,8 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
     return this.querySettings.isEnableTimestampPicos();
   }
 
-  private void ensureDatasetExists(String datasetName) throws BigQueryJdbcException {
+  private boolean ensureDatasetAndCheckNeedsTableExpiration(String datasetName)
+      throws BigQueryJdbcException {
     LOG.finer("++enter++");
     long effectiveExpirationMs = this.querySettings.getDestinationDatasetExpirationTime();
     BigQueryConnection initialConn = this.connection;
@@ -1938,7 +2017,7 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
     while (true) {
       Dataset dataset = fetchDatasetAwaitingInFlightCreation(datasetName, creationKey);
       if (dataset != null) {
-        return;
+        return needsPerTableExpiration(dataset, effectiveExpirationMs);
       }
 
       BigQueryConnection conn = this.connection;
@@ -1950,8 +2029,8 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
       }
       String ownerEmail = conn.resolveOwnerEmail();
       if (ownerEmail != null) {
-        createDataset(datasetName, effectiveExpirationMs, conn, ownerEmail);
-        return;
+        return createDatasetAndCheckExpiration(
+            datasetName, effectiveExpirationMs, conn, ownerEmail);
       }
 
       CountDownLatch creationLatch = new CountDownLatch(1);
@@ -1962,8 +2041,7 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
         continue;
       }
       try {
-        createDataset(datasetName, effectiveExpirationMs, conn, null);
-        return;
+        return createDatasetAndCheckExpiration(datasetName, effectiveExpirationMs, conn, null);
       } finally {
         IN_FLIGHT_DATASET_CREATIONS.remove(creationKey, creationLatch);
         creationLatch.countDown();
@@ -2005,7 +2083,7 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
     }
   }
 
-  private void createDataset(
+  private boolean createDatasetAndCheckExpiration(
       String datasetName, long effectiveExpirationMs, BigQueryConnection conn, String ownerEmail)
       throws BigQueryJdbcException {
     LOG.info("Auto-creating destination dataset: %s", datasetName);
@@ -2028,8 +2106,7 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
       if (ex.getCode() != HttpURLConnection.HTTP_CONFLICT) {
         throw new BigQueryJdbcException(ex);
       }
-      handleDatasetCreationConflict(datasetName, ownerEmail);
-      return;
+      return handleDatasetCreationConflict(datasetName, effectiveExpirationMs, ownerEmail);
     }
     if (ownerEmail == null) {
       try {
@@ -2039,9 +2116,11 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
         throw ex;
       }
     }
+    return effectiveExpirationMs < MIN_DATASET_DEFAULT_TABLE_LIFETIME_MS;
   }
 
-  private void handleDatasetCreationConflict(String datasetName, String ownerEmail)
+  private boolean handleDatasetCreationConflict(
+      String datasetName, long effectiveExpirationMs, String ownerEmail)
       throws BigQueryJdbcException {
     LOG.fine("Dataset %s was created concurrently.", datasetName);
     Dataset existingDataset = null;
@@ -2059,6 +2138,7 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
     if (ownerEmail == null) {
       verifyConcurrentlyCreatedDatasetAclRestricted(datasetName, existingDataset);
     }
+    return needsPerTableExpiration(existingDataset, effectiveExpirationMs);
   }
 
   private static final class DatasetAclInspection {
@@ -2143,6 +2223,18 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
           "Failed to delete newly created dataset %s after ACL restriction failure.",
           datasetName);
     }
+  }
+
+  private boolean needsPerTableExpiration(Dataset dataset, long effectiveExpirationMs) {
+    if (dataset == null) {
+      return true;
+    }
+    Long defaultTableLifetime = dataset.getDefaultTableLifetime();
+    if (defaultTableLifetime == null) {
+      return true;
+    }
+    return this.querySettings.hasExplicitDestinationDatasetExpirationTime()
+        && defaultTableLifetime != effectiveExpirationMs;
   }
 
   private String getDefaultDestinationTable() {

@@ -147,6 +147,28 @@ public class DataSourceTest {
         BigQueryJdbcUrlUtility.resolveEnvUniverseDomain(" custom-universe.example.com "));
   }
 
+  @Test
+  public void testDestinationDatasetExpirationTimeExplicitTracking() {
+    DataSource defaultDs = new DataSource();
+    assertFalse(defaultDs.hasExplicitDestinationDatasetExpirationTime());
+    assertEquals(
+        BigQueryJdbcUrlUtility.DEFAULT_DESTINATION_DATASET_EXPIRATION_TIME_VALUE,
+        defaultDs.getDestinationDatasetExpirationTime());
+
+    defaultDs.setDestinationDatasetExpirationTime(120_000L);
+    assertTrue(defaultDs.hasExplicitDestinationDatasetExpirationTime());
+    assertEquals(120_000L, defaultDs.getDestinationDatasetExpirationTime());
+
+    DataSource fromUrlUnset = DataSource.fromUrl(baseUrl().toString());
+    assertFalse(fromUrlUnset.hasExplicitDestinationDatasetExpirationTime());
+
+    DataSource fromUrlSetDefaultValue =
+        DataSource.fromUrl(
+            baseUrl().append("LargeResultsDatasetExpirationTime", 3_600_000L).toString());
+    assertTrue(fromUrlSetDefaultValue.hasExplicitDestinationDatasetExpirationTime());
+    assertEquals(3_600_000L, fromUrlSetDefaultValue.getDestinationDatasetExpirationTime());
+  }
+
   @ParameterizedTest
   @ValueSource(longs = {0L, -1L, -3_600_000L})
   public void testDestinationDatasetExpirationTimeRejectsNonPositiveValues(long invalidValue) {

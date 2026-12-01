@@ -1147,6 +1147,10 @@ public class DataSource implements javax.sql.DataSource {
         : (Long) BigQueryJdbcUrlUtility.DEFAULT_DESTINATION_DATASET_EXPIRATION_TIME_VALUE;
   }
 
+  boolean hasExplicitDestinationDatasetExpirationTime() {
+    return this.destinationDatasetExpirationTime != null;
+  }
+
   public void setUseQueryCache(Boolean useQueryCache) {
     this.useQueryCache = useQueryCache;
   }

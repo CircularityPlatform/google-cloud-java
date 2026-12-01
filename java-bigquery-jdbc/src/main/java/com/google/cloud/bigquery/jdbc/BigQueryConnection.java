@@ -219,6 +219,8 @@ public class BigQueryConnection extends BigQueryNoOpsConnection {
   String destinationTable;
   String destinationDataset;
   long destinationDatasetExpirationTime;
+  private final boolean explicitDestinationDatasetExpirationTime;
+  private final AtomicBoolean tempTableUpdateForbidden = new AtomicBoolean(false);
   String kmsKeyName;
   String universeDomain;
   Map<String, String> authProperties;
@@ -435,6 +437,8 @@ public class BigQueryConnection extends BigQueryNoOpsConnection {
       this.destinationTable = ds.getDestinationTable();
       this.destinationDataset = ds.getDestinationDataset();
       this.destinationDatasetExpirationTime = ds.getDestinationDatasetExpirationTime();
+      this.explicitDestinationDatasetExpirationTime =
+          ds.hasExplicitDestinationDatasetExpirationTime();
       this.kmsKeyName = ds.getKmsKeyName();
       this.transportChannelProvider =
           BigQueryJdbcProxyUtility.getTransportChannelProvider(
@@ -742,6 +746,18 @@ public class BigQueryConnection extends BigQueryNoOpsConnection {
 
   long getDestinationDatasetExpirationTime() {
     return this.destinationDatasetExpirationTime;
+  }
+
+  boolean hasExplicitDestinationDatasetExpirationTime() {
+    return this.explicitDestinationDatasetExpirationTime;
+  }
+
+  boolean isTempTableUpdateForbidden() {
+    return this.tempTableUpdateForbidden.get();
+  }
+
+  boolean markTempTableUpdateForbidden() {
+    return this.tempTableUpdateForbidden.compareAndSet(false, true);
   }
 
   String getKmsKeyName() {
@@ -1272,6 +1288,7 @@ public class BigQueryConnection extends BigQueryNoOpsConnection {
           this.clientInfo.clear();
           this.sqlWarnings.clear();
           this.holdability = ResultSet.CLOSE_CURSORS_AT_COMMIT;
+          this.tempTableUpdateForbidden.set(false);
 
           if (exceptionToThrow != null) {
             throw exceptionToThrow;
