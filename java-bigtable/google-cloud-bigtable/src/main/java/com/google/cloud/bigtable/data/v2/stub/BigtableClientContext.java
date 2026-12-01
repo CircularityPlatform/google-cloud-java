@@ -313,8 +313,12 @@ public class BigtableClientContext {
 
   @VisibleForTesting
   enum EndpointStatus {
+    // Valid port-443 subdomain of the configured universe; default Cloud Monitoring export is safe.
     SUPPORTED,
+    // Different universe, custom proxy/emulator, non-443 port, or malformed endpoint.
     OUTSIDE_UNIVERSE,
+    // Same universe, but REP (*.rep.*), named PSC (*.p.*), or private/restricted VIP with no
+    // derived monitoring endpoint.
     UNSUPPORTED_IN_UNIVERSE
   }
 
