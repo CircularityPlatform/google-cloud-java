@@ -22,6 +22,7 @@ import com.google.api.gax.rpc.ApiException;
 import com.google.api.gax.rpc.ServerStream;
 import com.google.api.gax.rpc.StatusCode;
 import com.google.cloud.Tuple;
+import com.google.cloud.bigquery.Acl;
 import com.google.cloud.bigquery.BigQuery;
 import com.google.cloud.bigquery.BigQuery.JobListOption;
 import com.google.cloud.bigquery.BigQuery.QueryResultsOption;
@@ -79,13 +80,18 @@ import java.sql.SQLException;
 import java.sql.SQLWarning;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingDeque;
@@ -112,6 +118,21 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
   private static final String DEFAULT_DATASET_NAME = "_google_jdbc";
   private static final String DEFAULT_TABLE_NAME = "temp_table_";
   private static final String JDBC_JOB_PREFIX = "google-jdbc-";
+  private static final long MIN_DATASET_DEFAULT_TABLE_LIFETIME_MS = 3_600_000L;
+  private static final Set<Acl.Entity> DEFAULT_DATASET_SPECIAL_GROUPS =
+      Collections.unmodifiableSet(
+          new HashSet<>(
+              Arrays.asList(
+                  Acl.Group.ofProjectOwners(),
+                  Acl.Group.ofProjectWriters(),
+                  Acl.Group.ofProjectReaders(),
+                  Acl.Group.ofAllAuthenticatedUsers())));
+  // Coordinates in-flight non-atomic (ownerEmail == null) dataset auto-creations within this JVM
+  // so concurrent threads do not observe an unpatched dataset via getDataset() before
+  // datasets.patch
+  // or empty-dataset rollback deletion completes.
+  private static final ConcurrentHashMap<String, CountDownLatch> IN_FLIGHT_DATASET_CREATIONS =
+      new ConcurrentHashMap<>();
   private static final int MAX_RETRY_COUNT = 5;
   private static final long RETRY_DELAY_MS = 2000L;
   // Reported when a failure carries no BigQuery or SQL error code, matching the fallback used by
@@ -976,9 +997,9 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
     }
 
     if (destinationDataset != null) {
-      checkIfDatasetExistElseCreate(destinationDataset);
+      ensureDatasetExists(destinationDataset);
     } else if (getUseLegacySql()) {
-      checkIfDatasetExistElseCreate(DEFAULT_DATASET_NAME);
+      ensureDatasetExists(DEFAULT_DATASET_NAME);
       destinationDataset = DEFAULT_DATASET_NAME;
     } else {
       throw new BigQueryJdbcException(
@@ -1907,18 +1928,220 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
     return this.querySettings.isEnableTimestampPicos();
   }
 
-  private void checkIfDatasetExistElseCreate(String datasetName) throws BigQueryJdbcException {
-    Dataset dataset = bigQuery.getDataset(DatasetId.of(datasetName));
-    if (dataset == null) {
-      LOG.info("Creating a hidden dataset: %s ", datasetName);
-      DatasetInfo.Builder datasetInfoBuilder =
-          DatasetInfo.newBuilder(datasetName)
-              .setDefaultTableLifetime(this.querySettings.getDestinationDatasetExpirationTime());
-      String location = this.connection.getLocation();
-      if (location != null && !location.isEmpty()) {
-        datasetInfoBuilder.setLocation(location);
+  private void ensureDatasetExists(String datasetName) throws BigQueryJdbcException {
+    LOG.finer("++enter++");
+    long effectiveExpirationMs = this.querySettings.getDestinationDatasetExpirationTime();
+    BigQueryConnection initialConn = this.connection;
+    String projectId = initialConn != null ? initialConn.getCatalog() : null;
+    String creationKey = (projectId != null ? projectId : "") + ":" + datasetName;
+
+    while (true) {
+      Dataset dataset = fetchDatasetAwaitingInFlightCreation(datasetName, creationKey);
+      if (dataset != null) {
+        return;
       }
-      bigQuery.create(datasetInfoBuilder.build());
+
+      BigQueryConnection conn = this.connection;
+      if (conn == null || this.isClosed) {
+        throw new BigQueryJdbcException("This " + getClass().getName() + " has been closed");
+      }
+      if (this.isCanceled) {
+        throw new BigQueryJdbcException("Query was cancelled.");
+      }
+      String ownerEmail = conn.resolveOwnerEmail();
+      if (ownerEmail != null) {
+        createDataset(datasetName, effectiveExpirationMs, conn, ownerEmail);
+        return;
+      }
+
+      CountDownLatch creationLatch = new CountDownLatch(1);
+      CountDownLatch existingLatch =
+          IN_FLIGHT_DATASET_CREATIONS.putIfAbsent(creationKey, creationLatch);
+      if (existingLatch != null) {
+        awaitDatasetCreationLatch(existingLatch, datasetName);
+        continue;
+      }
+      try {
+        createDataset(datasetName, effectiveExpirationMs, conn, null);
+        return;
+      } finally {
+        IN_FLIGHT_DATASET_CREATIONS.remove(creationKey, creationLatch);
+        creationLatch.countDown();
+      }
+    }
+  }
+
+  private Dataset fetchDatasetAwaitingInFlightCreation(String datasetName, String creationKey)
+      throws BigQueryJdbcException {
+    while (true) {
+      CountDownLatch before = IN_FLIGHT_DATASET_CREATIONS.get(creationKey);
+      if (before != null) {
+        awaitDatasetCreationLatch(before, datasetName);
+        continue;
+      }
+      Dataset dataset;
+      try {
+        dataset = bigQuery.getDataset(DatasetId.of(datasetName));
+      } catch (BigQueryException ex) {
+        throw new BigQueryJdbcException(ex);
+      }
+      CountDownLatch after = IN_FLIGHT_DATASET_CREATIONS.get(creationKey);
+      if (after != null) {
+        awaitDatasetCreationLatch(after, datasetName);
+        continue;
+      }
+      return dataset;
+    }
+  }
+
+  private static void awaitDatasetCreationLatch(CountDownLatch latch, String datasetName)
+      throws BigQueryJdbcException {
+    try {
+      latch.await();
+    } catch (InterruptedException ex) {
+      Thread.currentThread().interrupt();
+      throw new BigQueryJdbcException(
+          "Interrupted while waiting for dataset creation to complete: " + datasetName, ex);
+    }
+  }
+
+  private void createDataset(
+      String datasetName, long effectiveExpirationMs, BigQueryConnection conn, String ownerEmail)
+      throws BigQueryJdbcException {
+    LOG.info("Auto-creating destination dataset: %s", datasetName);
+    long datasetDefaultLifetimeMs =
+        Math.max(effectiveExpirationMs, MIN_DATASET_DEFAULT_TABLE_LIFETIME_MS);
+    DatasetInfo.Builder datasetInfoBuilder =
+        DatasetInfo.newBuilder(datasetName).setDefaultTableLifetime(datasetDefaultLifetimeMs);
+    String location = conn.getLocation();
+    if (location != null && !location.isEmpty()) {
+      datasetInfoBuilder.setLocation(location);
+    }
+    if (ownerEmail != null) {
+      datasetInfoBuilder.setAcl(
+          Collections.singletonList(Acl.of(new Acl.User(ownerEmail), Acl.Role.OWNER)));
+    }
+    Dataset createdDataset;
+    try {
+      createdDataset = bigQuery.create(datasetInfoBuilder.build());
+    } catch (BigQueryException ex) {
+      if (ex.getCode() != HttpURLConnection.HTTP_CONFLICT) {
+        throw new BigQueryJdbcException(ex);
+      }
+      handleDatasetCreationConflict(datasetName, ownerEmail);
+      return;
+    }
+    if (ownerEmail == null) {
+      try {
+        restrictAutoCreatedDatasetAclToCreator(datasetName, createdDataset);
+      } catch (BigQueryJdbcException | RuntimeException ex) {
+        deleteEmptyDatasetBestEffort(datasetName);
+        throw ex;
+      }
+    }
+  }
+
+  private void handleDatasetCreationConflict(String datasetName, String ownerEmail)
+      throws BigQueryJdbcException {
+    LOG.fine("Dataset %s was created concurrently.", datasetName);
+    Dataset existingDataset = null;
+    try {
+      existingDataset = bigQuery.getDataset(DatasetId.of(datasetName));
+    } catch (BigQueryException reloadEx) {
+      if (ownerEmail == null) {
+        throw new BigQueryJdbcException(
+            "Could not verify ACL on concurrently created dataset " + datasetName, reloadEx);
+      }
+      LOG.fine(
+          "Could not reload concurrently created dataset %s: %s",
+          datasetName, reloadEx.getMessage());
+    }
+    if (ownerEmail == null) {
+      verifyConcurrentlyCreatedDatasetAclRestricted(datasetName, existingDataset);
+    }
+  }
+
+  private static final class DatasetAclInspection {
+    private final List<Acl> nonDefaultGroupAcls;
+    private final boolean hasDefaultSpecialGroupAcl;
+    private final boolean hasNonDefaultGroupOwner;
+
+    private DatasetAclInspection(
+        List<Acl> nonDefaultGroupAcls,
+        boolean hasDefaultSpecialGroupAcl,
+        boolean hasNonDefaultGroupOwner) {
+      this.nonDefaultGroupAcls = nonDefaultGroupAcls;
+      this.hasDefaultSpecialGroupAcl = hasDefaultSpecialGroupAcl;
+      this.hasNonDefaultGroupOwner = hasNonDefaultGroupOwner;
+    }
+  }
+
+  private static DatasetAclInspection inspectDatasetAcl(
+      String datasetName, Dataset dataset, String datasetOrigin) throws BigQueryJdbcException {
+    if (dataset == null || dataset.getAcl() == null) {
+      throw new BigQueryJdbcException(
+          "Could not verify ACL on " + datasetOrigin + " dataset " + datasetName);
+    }
+    List<Acl> nonDefaultGroupAcls = new ArrayList<>();
+    boolean hasDefaultSpecialGroupAcl = false;
+    boolean hasNonDefaultGroupOwner = false;
+    for (Acl acl : dataset.getAcl()) {
+      if (DEFAULT_DATASET_SPECIAL_GROUPS.contains(acl.getEntity())) {
+        hasDefaultSpecialGroupAcl = true;
+        continue;
+      }
+      nonDefaultGroupAcls.add(acl);
+      if (Acl.Role.OWNER.equals(acl.getRole())) {
+        hasNonDefaultGroupOwner = true;
+      }
+    }
+    return new DatasetAclInspection(
+        nonDefaultGroupAcls, hasDefaultSpecialGroupAcl, hasNonDefaultGroupOwner);
+  }
+
+  private void restrictAutoCreatedDatasetAclToCreator(String datasetName, Dataset createdDataset)
+      throws BigQueryJdbcException {
+    DatasetAclInspection inspection =
+        inspectDatasetAcl(datasetName, createdDataset, "auto-created");
+    if (!inspection.hasNonDefaultGroupOwner) {
+      throw new BigQueryJdbcException(
+          "Auto-created dataset "
+              + datasetName
+              + " has no non-group OWNER ACL entry; refusing to leave default group ACLs intact.");
+    }
+    if (!inspection.hasDefaultSpecialGroupAcl) {
+      return;
+    }
+    try {
+      this.bigQuery.update(
+          DatasetInfo.newBuilder(datasetName).setAcl(inspection.nonDefaultGroupAcls).build());
+    } catch (BigQueryException ex) {
+      throw new BigQueryJdbcException(ex);
+    }
+  }
+
+  private void verifyConcurrentlyCreatedDatasetAclRestricted(
+      String datasetName, Dataset existingDataset) throws BigQueryJdbcException {
+    DatasetAclInspection inspection =
+        inspectDatasetAcl(datasetName, existingDataset, "concurrently created");
+    if (inspection.hasDefaultSpecialGroupAcl || !inspection.hasNonDefaultGroupOwner) {
+      throw new BigQueryJdbcException(
+          "Concurrently created dataset "
+              + datasetName
+              + " still has default project group ACLs or no non-group OWNER; refusing to mutate"
+              + " ACLs on a dataset not created by this connection. Pre-create LargeResultDataset"
+              + " with the desired ACLs for multi-process workloads.");
+    }
+  }
+
+  private void deleteEmptyDatasetBestEffort(String datasetName) {
+    try {
+      this.bigQuery.delete(DatasetId.of(datasetName));
+    } catch (RuntimeException deleteEx) {
+      LOG.warning(
+          deleteEx,
+          "Failed to delete newly created dataset %s after ACL restriction failure.",
+          datasetName);
     }
   }
 
