@@ -92,6 +92,7 @@ class BigtableClientContextTest {
   private BuiltinOtelFactory capturingOtelFactory;
   private Logger contextLogger;
   private Level originalLogLevel;
+  private boolean originalUseParentHandlers;
   private CapturingLogHandler logHandler;
 
   private static final class CapturedOtelCall {
@@ -140,7 +141,9 @@ class BigtableClientContextTest {
         };
     contextLogger = Logger.getLogger(BigtableClientContext.class.getName());
     originalLogLevel = contextLogger.getLevel();
+    originalUseParentHandlers = contextLogger.getUseParentHandlers();
     contextLogger.setLevel(Level.ALL);
+    contextLogger.setUseParentHandlers(false);
     logHandler = new CapturingLogHandler();
     contextLogger.addHandler(logHandler);
   }
@@ -148,6 +151,7 @@ class BigtableClientContextTest {
   @AfterEach
   void tearDown() {
     contextLogger.removeHandler(logHandler);
+    contextLogger.setUseParentHandlers(originalUseParentHandlers);
     contextLogger.setLevel(originalLogLevel);
     executor.shutdownNow();
   }
@@ -582,6 +586,7 @@ class BigtableClientContextTest {
             .setCredentialsProvider(FixedCredentialsProvider.create(creds))
             .setUniverseDomain("s3nsapis.fr")
             .setEndpoint(endpoint)
+            .setMtlsEndpoint(null)
             .build();
 
     BigtableClientContext ctx =
