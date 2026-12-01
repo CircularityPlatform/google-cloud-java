@@ -86,6 +86,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -170,6 +171,12 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
 
   final BigQuerySettings querySettings;
 
+  private enum TempTableDeleteResult {
+    DELETED,
+    NOT_FOUND,
+    FAILED_OR_FORBIDDEN
+  }
+
   private static final class TempTablePlan {
     static final TempTablePlan NONE = new TempTablePlan(null, false);
 
@@ -181,6 +188,13 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
       this.needsTableExpiration = needsTableExpiration;
     }
   }
+
+  private final Set<TableId> trackedTempTables = ConcurrentHashMap.newKeySet();
+  private final Map<ResultSet, TableId> resultSetTempTables =
+      Collections.synchronizedMap(new IdentityHashMap<>());
+  // Guarded by cancelLock: tracks the generated temp table owned by an active runQuery() execution
+  // so concurrent Statement.close() does not delete it before the job or ResultSet worker stops.
+  private TableId activeExecutionTempTableId = null;
 
   // Variables Required for the ReferenceQueue implementation
   static ReferenceQueue<BigQueryArrowResultSet> referenceQueueArrowRs = new ReferenceQueue<>();
@@ -347,6 +361,7 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
     runQuery(sql, jobConfiguration.build(), tempTablePlan);
 
     if (!isSingularResultSet()) {
+      cleanupPreviousExecution();
       throw new BigQueryJdbcException(
           "Query returned more than one or didn't return any ResultSet.");
     }
@@ -628,7 +643,16 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
   private void closeStatementResources() throws SQLException {
     LOG.finer("++enter++");
     BigQueryConnection conn = this.connection;
+    // Clear resultSetTempTables before closing the ResultSet so a transient delete error does not
+    // immediately trigger a second back-to-back delete attempt in deleteAllTrackedTempTables.
+    this.resultSetTempTables.clear();
     closeCurrentResultSetWithoutCompletion();
+    TableId inFlightTableId;
+    synchronized (cancelLock) {
+      inFlightTableId = this.activeExecutionTempTableId;
+    }
+    deleteAllTrackedTempTables(
+        /* jobTerminated= */ true, /* finalSweep= */ true, inFlightTableId, conn);
     this.batchQueries.clear();
     synchronized (cancelLock) {
       this.currentUpdateCount = -1;
@@ -644,8 +668,15 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
       checkClosed();
       this.isCanceled = false;
     }
-    closeCurrentResultSetWithoutCompletion();
+    cleanupPreviousExecution();
     checkNotClosedOrCanceled();
+  }
+
+  private void cleanupPreviousExecution() throws SQLException {
+    this.resultSetTempTables.clear();
+    closeCurrentResultSetWithoutCompletion();
+    deleteAllTrackedTempTables(
+        /* jobTerminated= */ true, /* finalSweep= */ true, null, this.connection);
   }
 
   private void closeCurrentResultSetWithoutCompletion() throws SQLException {
@@ -692,11 +723,19 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
   }
 
   private void onResultSetClosedInternal(ResultSet closedResultSet) {
+    TableId tableToDelete = this.resultSetTempTables.remove(closedResultSet);
     boolean willCloseStatement =
         closedResultSet == this.currentResultSet
             && !this.isClosed
             && isCloseOnCompletion()
             && !hasMoreResults();
+    if (tableToDelete != null) {
+      deleteTempTableBestEffort(
+          tableToDelete,
+          /* jobTerminated= */ true,
+          /* finalSweep= */ willCloseStatement,
+          this.connection);
+    }
     if (willCloseStatement) {
       try {
         close();
@@ -704,6 +743,63 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
         LOG.warning(ex, "Exception during ResultSet.close() operation.");
       }
     }
+  }
+
+  private void deleteAllTrackedTempTables(
+      boolean jobTerminated, boolean finalSweep, TableId skipTableId, BigQueryConnection conn) {
+    for (TableId tableId : this.trackedTempTables) {
+      if (tableId.equals(skipTableId)) {
+        continue;
+      }
+      deleteTempTableBestEffort(tableId, jobTerminated, finalSweep, conn);
+    }
+  }
+
+  /**
+   * Attempts a best-effort deletion of {@code tableId} and returns whether the table was deleted
+   * (or already untracked), not found (404), or failed/skipped due to permissions or RPC errors.
+   */
+  private TempTableDeleteResult deleteTempTableBestEffort(
+      TableId tableId, boolean jobTerminated, boolean finalSweep, BigQueryConnection conn) {
+    if (finalSweep) {
+      if (!this.trackedTempTables.remove(tableId)) {
+        return TempTableDeleteResult.DELETED;
+      }
+    } else if (!this.trackedTempTables.contains(tableId)) {
+      return TempTableDeleteResult.DELETED;
+    }
+    if (conn != null && conn.isTempTableDeleteForbidden()) {
+      this.trackedTempTables.remove(tableId);
+      return TempTableDeleteResult.FAILED_OR_FORBIDDEN;
+    }
+    boolean shouldUntrack = finalSweep;
+    TempTableDeleteResult result = TempTableDeleteResult.FAILED_OR_FORBIDDEN;
+    try {
+      boolean deleted = this.bigQuery.delete(tableId);
+      if (deleted || jobTerminated) {
+        shouldUntrack = true;
+      }
+      result = deleted ? TempTableDeleteResult.DELETED : TempTableDeleteResult.NOT_FOUND;
+      LOG.fine("Deleted temporary destination table %s (deleted=%s).", tableId, deleted);
+    } catch (RuntimeException ex) {
+      if (isAccessDeniedException(ex)) {
+        shouldUntrack = true;
+        if (conn == null || conn.markTempTableDeleteForbidden()) {
+          LOG.warning(
+              "Permission denied deleting temporary destination table %s; skipping further temp"
+                  + " table deletes on this connection: %s",
+              tableId, ex.getMessage());
+        }
+      } else {
+        LOG.warning(
+            "Failed to delete temporary destination table %s: %s", tableId, ex.getMessage());
+      }
+    } finally {
+      if (!finalSweep && shouldUntrack) {
+        this.trackedTempTables.remove(tableId);
+      }
+    }
+    return result;
   }
 
   private void applyTempTableExpirationBestEffort(TableId tableId, BigQueryConnection conn) {
@@ -965,7 +1061,11 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
 
     TableId executionTempTableId = tempTablePlan.tempTableId;
     boolean applyTempTableExpiration = tempTablePlan.needsTableExpiration;
+    boolean tempTableExpirationApplied = false;
+    boolean tempTableRetainedForResultSet = false;
     boolean executionStarted = false;
+    boolean jobTerminated = false;
+    boolean terminalJobError = false;
     BigQueryConnection conn = null;
 
     long startTime = System.currentTimeMillis();
@@ -982,11 +1082,17 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
         executionStarted = true;
         conn = this.connection;
         resetStatementFields();
+        if (executionTempTableId != null) {
+          this.trackedTempTables.add(executionTempTableId);
+          this.activeExecutionTempTableId = executionTempTableId;
+        }
       }
       ExecuteResult executeResult = executeJob(jobConfiguration, conn);
+      jobTerminated = true;
       checkNotClosedOrCanceled();
       if (executionTempTableId != null && applyTempTableExpiration) {
         applyTempTableExpirationBestEffort(executionTempTableId, conn);
+        tempTableExpirationApplied = true;
         checkNotClosedOrCanceled();
       }
       StatementType statementType = getStatementType(executeResult);
@@ -1000,6 +1106,13 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
       boolean aborted;
       synchronized (cancelLock) {
         aborted = this.isClosed || this.isCanceled;
+        if (!aborted) {
+          this.activeExecutionTempTableId = null;
+          if (executionTempTableId != null && this.currentResultSet != null) {
+            this.resultSetTempTables.put(this.currentResultSet, executionTempTableId);
+            tempTableRetainedForResultSet = true;
+          }
+        }
       }
       if (aborted) {
         closeCurrentResultSetWithoutCompletion();
@@ -1014,6 +1127,10 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
       Thread.currentThread().interrupt();
       throw new BigQueryJdbcException("Interrupted during runQuery", ex);
     } catch (BigQueryException ex) {
+      if (!this.isCanceled && isTerminalJobError(ex)) {
+        jobTerminated = true;
+        terminalJobError = true;
+      }
       errorCode = TelemetryManager.extractErrorCode(ex);
       if (ex.getMessage() != null && ex.getMessage().contains("Syntax error")) {
         throw new BigQueryJdbcSqlSyntaxErrorException("BigQueryException during runQuery", ex);
@@ -1040,6 +1157,26 @@ public class BigQueryStatement extends BigQueryNoOpsStatement {
         }
 
         recordExecution(this.currentExecutionBuilder, durationMs);
+      }
+      if (executionTempTableId != null) {
+        boolean statementClosed;
+        synchronized (cancelLock) {
+          if (executionTempTableId.equals(this.activeExecutionTempTableId)) {
+            this.activeExecutionTempTableId = null;
+          }
+          statementClosed = this.isClosed;
+        }
+        if (!tempTableRetainedForResultSet) {
+          TempTableDeleteResult deleteResult =
+              deleteTempTableBestEffort(
+                  executionTempTableId, jobTerminated, /* finalSweep= */ statementClosed, conn);
+          if (deleteResult == TempTableDeleteResult.FAILED_OR_FORBIDDEN
+              && !terminalJobError
+              && applyTempTableExpiration
+              && !tempTableExpirationApplied) {
+            applyTempTableExpirationBestEffort(executionTempTableId, conn);
+          }
+        }
       }
     }
   }

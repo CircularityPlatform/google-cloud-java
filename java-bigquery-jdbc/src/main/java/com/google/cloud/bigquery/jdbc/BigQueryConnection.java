@@ -221,6 +221,7 @@ public class BigQueryConnection extends BigQueryNoOpsConnection {
   long destinationDatasetExpirationTime;
   private final boolean explicitDestinationDatasetExpirationTime;
   private final AtomicBoolean tempTableUpdateForbidden = new AtomicBoolean(false);
+  private final AtomicBoolean tempTableDeleteForbidden = new AtomicBoolean(false);
   String kmsKeyName;
   String universeDomain;
   Map<String, String> authProperties;
@@ -760,6 +761,14 @@ public class BigQueryConnection extends BigQueryNoOpsConnection {
     return this.tempTableUpdateForbidden.compareAndSet(false, true);
   }
 
+  boolean isTempTableDeleteForbidden() {
+    return this.tempTableDeleteForbidden.get();
+  }
+
+  boolean markTempTableDeleteForbidden() {
+    return this.tempTableDeleteForbidden.compareAndSet(false, true);
+  }
+
   String getKmsKeyName() {
     return this.kmsKeyName;
   }
@@ -1289,6 +1298,7 @@ public class BigQueryConnection extends BigQueryNoOpsConnection {
           this.sqlWarnings.clear();
           this.holdability = ResultSet.CLOSE_CURSORS_AT_COMMIT;
           this.tempTableUpdateForbidden.set(false);
+          this.tempTableDeleteForbidden.set(false);
 
           if (exceptionToThrow != null) {
             throw exceptionToThrow;
